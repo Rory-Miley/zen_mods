@@ -4,38 +4,130 @@ set -euo pipefail
 # Root of the zen_mods repository
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Detect OS and locate Zen profiles directory
-OS_NAME="$(uname -s)"
-case "$OS_NAME" in
-  Darwin)
-    ZEN_PROFILES_DIR="${HOME}/Library/Application Support/zen/Profiles"
-    ;;
-  Linux)
-    if [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}/zen" ]]; then
-      ZEN_PROFILES_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/zen"
-    elif [[ -d "${HOME}/.zen" ]]; then
-      ZEN_PROFILES_DIR="${HOME}/.zen"
-    elif [[ -d "${HOME}/.var/app/app.zen_browser.zen/.zen" ]]; then
-      ZEN_PROFILES_DIR="${HOME}/.var/app/app.zen_browser.zen/.zen"
-    else
-      ZEN_PROFILES_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/zen"
-    fi
-    ;;
-  *)
-    echo "Error: Unsupported OS '$OS_NAME'. Set ZEN_PROFILE=\"/path/to/profile\" manually." >&2
-    exit 1
-    ;;
-esac
-
-# Find active Zen profile (defaults to *.Default (release))
+# Auto-detect Zen profile if ZEN_PROFILE is not explicitly set
+CANDIDATE_DIRS=()
 if [[ -z "${ZEN_PROFILE:-}" ]]; then
-  if [[ -d "$ZEN_PROFILES_DIR" ]]; then
-    ZEN_PROFILE="$(find "$ZEN_PROFILES_DIR" -maxdepth 1 -type d -name "*.Default (release)" | head -n 1)"
-  fi
+  OS_NAME="$(uname -s)"
+  case "$OS_NAME" in
+    Darwin)
+      CANDIDATE_DIRS=(
+        "${HOME}/Library/Application Support/zen"
+      )
+      ;;
+    Linux)
+      CANDIDATE_DIRS=(
+        "${XDG_CONFIG_HOME:-$HOME/.config}/zen"
+        "${HOME}/.zen"
+        "${HOME}/.var/app/app.zen_browser.zen/config/zen"
+        "${HOME}/.var/app/app.zen_browser.zen/.zen"
+      )
+      ;;
+    *)
+      echo "Error: Unsupported OS '$OS_NAME'. Set ZEN_PROFILE=\"/path/to/profile\" manually." >&2
+      exit 1
+      ;;
+  esac
+
+  ZEN_PROFILE="$(python3 - "${CANDIDATE_DIRS[@]}" <<'PYEOF'
+import configparser
+import glob
+import os
+import sys
+
+
+def resolve_ini_profile(base_dir):
+    # 1. Check installs.ini for the active install's Default profile
+    installs_ini = os.path.join(base_dir, "installs.ini")
+    if os.path.isfile(installs_ini):
+        cp = configparser.RawConfigParser()
+        try:
+            cp.read(installs_ini, encoding="utf-8")
+            for section in cp.sections():
+                default_rel = cp.get(section, "Default", fallback="").strip()
+                if default_rel:
+                    path = os.path.join(base_dir, default_rel)
+                    if os.path.isdir(path):
+                        return path
+        except Exception:
+            pass
+
+    # 2. Check profiles.ini ([Install*] Default, then [Profile*] Default=1)
+    profiles_ini = os.path.join(base_dir, "profiles.ini")
+    fallback_profiles = []
+    if os.path.isfile(profiles_ini):
+        cp = configparser.RawConfigParser()
+        try:
+            cp.read(profiles_ini, encoding="utf-8")
+            for section in cp.sections():
+                if section.startswith("Install"):
+                    default_rel = cp.get(section, "Default", fallback="").strip()
+                    if default_rel:
+                        path = os.path.join(base_dir, default_rel)
+                        if os.path.isdir(path):
+                            return path
+            for section in cp.sections():
+                if section.startswith("Profile"):
+                    raw_path = cp.get(section, "Path", fallback="").strip()
+                    is_rel = cp.get(section, "IsRelative", fallback="1").strip() == "1"
+                    if not raw_path:
+                        continue
+                    path = os.path.join(base_dir, raw_path) if is_rel else raw_path
+                    if not os.path.isdir(path):
+                        continue
+                    if cp.get(section, "Default", fallback="").strip() == "1":
+                        return path
+                    fallback_profiles.append(path)
+        except Exception:
+            pass
+    return None, fallback_profiles
+
+
+def resolve_glob_profile(base_dir):
+    search_roots = [base_dir]
+    profiles_sub = os.path.join(base_dir, "Profiles")
+    if os.path.isdir(profiles_sub):
+        search_roots.insert(0, profiles_sub)
+
+    patterns = [
+        "*.Default (release)",
+        "*.default-release",
+        "*.Default (twilight)",
+        "*.Default (beta)",
+        "*.default*",
+        "*.Default*",
+    ]
+    for root in search_roots:
+        for pat in patterns:
+            matches = sorted(p for p in glob.glob(os.path.join(root, pat)) if os.path.isdir(p))
+            if matches:
+                return matches[0]
+    return None
+
+
+for candidate in sys.argv[1:]:
+    if not os.path.isdir(candidate):
+        continue
+    ini_result = resolve_ini_profile(candidate)
+    if isinstance(ini_result, str):
+        print(ini_result)
+        sys.exit(0)
+    _, fallback_profiles = ini_result
+    found = resolve_glob_profile(candidate) or (fallback_profiles[0] if fallback_profiles else None)
+    if found:
+        print(found)
+        sys.exit(0)
+PYEOF
+  )"
 fi
 
-if [[ -z "$ZEN_PROFILE" || ! -d "$ZEN_PROFILE" ]]; then
-  echo "Error: Could not find Zen profile directory in: $ZEN_PROFILES_DIR" >&2
+if [[ -z "${ZEN_PROFILE:-}" || ! -d "$ZEN_PROFILE" ]]; then
+  echo "Error: Could not find a Zen profile directory." >&2
+  if [[ "${#CANDIDATE_DIRS[@]}" -gt 0 ]]; then
+    echo "Searched:" >&2
+    for d in "${CANDIDATE_DIRS[@]}"; do
+      echo "  - $d" >&2
+    done
+  fi
   echo "Set ZEN_PROFILE=\"/path/to/profile\" and try again." >&2
   exit 1
 fi
